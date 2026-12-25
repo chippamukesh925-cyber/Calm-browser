@@ -1,0 +1,503 @@
+name: Build TV Browser
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Write the app
+        run: |
+          mkdir -p src/main/java/com/calm/browser
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = 'browser'
+          EOF
+          cat > build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.calm.browser'
+            compileSdk 34
+            defaultConfig { applicationId 'com.calm.browser'; minSdk 26; targetSdk 33; versionCode 1; versionName '1.0' }
+            lint { abortOnError false }
+          }
+          EOF
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.INTERNET"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE"/>
+            <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29"/>
+            <uses-feature android:name="android.software.leanback" android:required="false"/>
+            <uses-feature android:name="android.hardware.touchscreen" android:required="false"/>
+            <application android:label="Calm Browser" android:icon="@android:drawable/ic_menu_compass"
+                android:banner="@android:drawable/ic_menu_compass" android:usesCleartextTraffic="true"
+                android:requestLegacyExternalStorage="true" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true"
+                  android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|screenLayout|smallestScreenSize|uiMode">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                  <category android:name="android.intent.category.LEANBACK_LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <service android:name=".MainActivity$Keep" android:exported="false"/>
+            </application>
+          </manifest>
+          EOF
+          cat > src/main/java/com/calm/browser/MainActivity.java <<'EOF'
+          package com.calm.browser;
+
+          import android.app.*;
+          import android.content.*;
+          import android.graphics.*;
+          import android.graphics.drawable.*;
+          import android.net.Uri;
+          import android.os.*;
+          import android.os.storage.*;
+          import android.provider.DocumentsContract;
+          import android.provider.Settings;
+          import android.view.*;
+          import android.view.inputmethod.*;
+          import android.webkit.*;
+          import android.widget.*;
+          import java.io.*;
+          import java.net.*;
+          import java.util.*;
+          import java.util.concurrent.CopyOnWriteArrayList;
+
+          public class MainActivity extends Activity {
+            static final String HOME = "https://start.local/";
+            static final Handler ui = new Handler(Looper.getMainLooper());
+            static final CopyOnWriteArrayList<Job> jobs = new CopyOnWriteArrayList<>();
+            static int active = 0;
+            static class Job { String name; volatile String status = "Starting"; volatile boolean stop, done; }
+
+            WebView web; EditText bar; ProgressBar progress; FrameLayout root, stage; View cursor, full;
+            SharedPreferences prefs; boolean cursorOn; float cx = 400, cy = 250; long downAt;
+
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              prefs = getSharedPreferences("s", 0);
+              root = new FrameLayout(this);
+              LinearLayout page = new LinearLayout(this);
+              page.setOrientation(LinearLayout.VERTICAL);
+              LinearLayout top = new LinearLayout(this);
+              top.setBackgroundColor(0xFFF6F6F8);
+              top.setGravity(Gravity.CENTER_VERTICAL);
+              top.setPadding(dp(12), dp(6), dp(12), dp(6));
+              button(top, "\u2039", () -> { if (web.canGoBack()) web.goBack(); });
+              button(top, "\u203A", () -> { if (web.canGoForward()) web.goForward(); });
+              button(top, "\u21BB", () -> web.reload());
+              button(top, "Home", this::home);
+              bar = new EditText(this);
+              bar.setSingleLine();
+              bar.setHint("Search or enter website");
+              bar.setGravity(Gravity.CENTER);
+              bar.setSelectAllOnFocus(true);
+              bar.setTextSize(15);
+              bar.setBackground(look(0xFFE9E9ED, 0xFFD6E8FF));
+              bar.setPadding(dp(14), dp(8), dp(14), dp(8));
+              bar.setImeOptions(EditorInfo.IME_ACTION_GO);
+              bar.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_VARIATION_URI);
+              bar.setOnEditorActionListener((v, id, e) -> {
+                if (e == null || e.getAction() == KeyEvent.ACTION_DOWN) go(bar.getText().toString());
+                return true;
+              });
+              top.addView(bar, new LinearLayout.LayoutParams(0, -2, 1));
+              button(top, "\u2606", this::addBookmark);
+              button(top, "Bookmarks", () -> list("bookmarks"));
+              button(top, "History", () -> list("history"));
+              button(top, "Downloads", this::downloads);
+              button(top, "Save to", this::pickStorage);
+              button(top, "Cursor", this::toggleCursor);
+              page.addView(top, -1, -2);
+              progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+              page.addView(progress, -1, dp(3));
+              stage = new FrameLayout(this);
+              web = new WebView(this);
+              stage.addView(web, -1, -1);
+              cursor = new View(this);
+              GradientDrawable dot = new GradientDrawable();
+              dot.setShape(GradientDrawable.OVAL);
+              dot.setColor(0xCC007AFF);
+              dot.setStroke(dp(2), Color.WHITE);
+              cursor.setBackground(dot);
+              cursor.setVisibility(View.GONE);
+              stage.addView(cursor, dp(18), dp(18));
+              page.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+              root.addView(page);
+              setContentView(root);
+              setup();
+              home();
+            }
+
+            int dp(int n) { return (int) (n * getResources().getDisplayMetrics().density); }
+
+            Drawable look(int normal, int focused) {
+              StateListDrawable s = new StateListDrawable();
+              GradientDrawable f = new GradientDrawable(), n = new GradientDrawable();
+              f.setColor(focused); f.setCornerRadius(dp(12)); f.setStroke(dp(2), 0xFF007AFF);
+              n.setColor(normal); n.setCornerRadius(dp(12));
+              s.addState(new int[]{android.R.attr.state_focused}, f);
+              s.addState(new int[]{}, n);
+              return s;
+            }
+
+            void button(LinearLayout row, String text, Runnable r) {
+              TextView t = new TextView(this);
+              t.setText(text);
+              t.setTextColor(0xFF007AFF);
+              t.setTextSize(text.length() == 1 ? 24 : 13);
+              t.setGravity(Gravity.CENTER);
+              t.setMinWidth(dp(36));
+              t.setPadding(dp(8), dp(4), dp(8), dp(4));
+              t.setFocusable(true);
+              t.setBackground(look(0, 0xFFD6E8FF));
+              t.setOnClickListener(v -> r.run());
+              row.addView(t);
+            }
+
+            void setup() {
+              WebSettings s = web.getSettings();
+              s.setJavaScriptEnabled(true);
+              s.setDomStorageEnabled(true);
+              s.setUseWideViewPort(true);
+              s.setLoadWithOverviewMode(true);
+              s.setBuiltInZoomControls(true);
+              s.setDisplayZoomControls(false);
+              CookieManager.getInstance().setAcceptThirdPartyCookies(web, true);
+              web.setWebViewClient(new WebViewClient() {
+                @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
+                  String sc = r.getUrl().getScheme();
+                  return !("http".equals(sc) || "https".equals(sc));
+                }
+                @Override public void onPageFinished(WebView v, String url) {
+                  if (url.startsWith("http") && !url.startsWith(HOME)) {
+                    bar.setText(url);
+                    save("history", v.getTitle(), url);
+                  }
+                }
+              });
+              web.setWebChromeClient(new WebChromeClient() {
+                @Override public void onProgressChanged(WebView v, int p) {
+                  progress.setProgress(p);
+                  progress.setVisibility(p == 100 ? View.INVISIBLE : View.VISIBLE);
+                }
+                @Override public void onShowCustomView(View v, CustomViewCallback c) {
+                  full = v;
+                  v.setBackgroundColor(Color.BLACK);
+                  root.addView(v, -1, -1);
+                }
+                @Override public void onHideCustomView() {
+                  root.removeView(full);
+                  full = null;
+                }
+              });
+              web.setDownloadListener((url, agent, disposition, mime, len) -> ask(url, agent, disposition, mime));
+            }
+
+            void home() {
+              StringBuilder h = new StringBuilder("<meta name=viewport content='width=device-width'><body style='font-family:sans-serif;background:#f6f6f8;text-align:center;padding-top:8%'><h1>Favourites</h1>");
+              for (String n : new String[]{"Google", "YouTube", "Wikipedia", "GitHub"})
+                h.append("<a style='display:inline-block;background:#fff;border-radius:18px;padding:30px;margin:10px;min-width:110px;text-decoration:none;color:#111' href='https://www.")
+                 .append(n.toLowerCase(Locale.ROOT)).append(n.equals("Wikipedia") ? ".org'>" : ".com'>").append(n).append("</a>");
+              bar.setText("");
+              web.loadDataWithBaseURL(HOME, h.toString(), "text/html", "utf-8", null);
+            }
+
+            void go(String t) {
+              t = t.trim();
+              if (t.isEmpty()) return;
+              if (!t.startsWith("http://") && !t.startsWith("https://"))
+                t = t.contains(".") && !t.contains(" ") ? "https://" + t : "https://www.google.com/search?q=" + Uri.encode(t);
+              ((InputMethodManager) getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(bar.getWindowToken(), 0);
+              web.loadUrl(t);
+              web.requestFocus();
+            }
+
+            void save(String key, String title, String url) {
+              ArrayList<String> l = new ArrayList<>(Arrays.asList(prefs.getString(key, "").split("\n")));
+              String row = (title == null ? url : title.replaceAll("[\t\n]", " ")) + "\t" + url;
+              l.removeIf(x -> x.isEmpty() || x.endsWith("\t" + url));
+              l.add(0, row);
+              if (l.size() > 100) l.remove(l.size() - 1);
+              prefs.edit().putString(key, String.join("\n", l)).apply();
+            }
+
+            void addBookmark() {
+              String u = web.getUrl();
+              if (u != null && u.startsWith("http") && !u.startsWith(HOME)) { save("bookmarks", web.getTitle(), u); toast(this, "Bookmarked"); }
+            }
+
+            void list(String key) {
+              String all = prefs.getString(key, "");
+              if (all.isEmpty()) { toast(this, "Nothing here yet"); return; }
+              String[] rows = all.split("\n"), names = new String[rows.length];
+              for (int i = 0; i < rows.length; i++) names[i] = rows[i].split("\t")[0];
+              new AlertDialog.Builder(this).setTitle(key)
+                .setItems(names, (d, i) -> go(rows[i].substring(rows[i].lastIndexOf('\t') + 1)))
+                .setNegativeButton("Clear all", (d, i) -> prefs.edit().remove(key).apply())
+                .setPositiveButton("Close", null).show();
+            }
+
+            boolean allowed() {
+              if (Build.VERSION.SDK_INT >= 30) return Environment.isExternalStorageManager();
+              return checkSelfPermission(android.Manifest.permission.WRITE_EXTERNAL_STORAGE) == 0;
+            }
+
+            String folder() {
+              File d = getExternalFilesDir(null);
+              return prefs.getString("folder", (d == null ? getFilesDir() : d).getAbsolutePath());
+            }
+
+            void pickStorage() {
+              ArrayList<String> names = new ArrayList<>();
+              ArrayList<Runnable> acts = new ArrayList<>();
+              StorageManager sm = (StorageManager) getSystemService(STORAGE_SERVICE);
+              for (File f : getExternalFilesDirs(null)) {
+                if (f == null) continue;
+                StorageVolume v = sm.getStorageVolume(f);
+                String label = v == null ? "Storage" : v.getDescription(this);
+                String p = f.getAbsolutePath();
+                names.add(label + ": app folder (no permission)");
+                acts.add(() -> choose(p));
+                int i = p.indexOf("/Android/");
+                if (i > 0 && allowed()) {
+                  names.add(label + ": choose any folder");
+                  acts.add(() -> browse(new File(p.substring(0, i))));
+                }
+              }
+              names.add("TV folder picker (not on all TVs)");
+              acts.add(() -> {
+                try { startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), 7); }
+                catch (Exception e) { toast(this, "This TV has no folder picker"); }
+              });
+              if (!allowed()) { names.add("Allow access to the whole drive"); acts.add(this::askAccess); }
+              new AlertDialog.Builder(this).setTitle("Save downloads to")
+                .setItems(names.toArray(new String[0]), (d, i) -> acts.get(i).run()).show();
+            }
+
+            void askAccess() {
+              if (Build.VERSION.SDK_INT < 30) {
+                requestPermissions(new String[]{android.Manifest.permission.WRITE_EXTERNAL_STORAGE}, 1);
+                return;
+              }
+              try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName())));
+              } catch (Exception e) {
+                try { startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)); }
+                catch (Exception e2) { toast(this, "This TV has no permission screen. Use an app folder."); }
+              }
+            }
+
+            void choose(String path) {
+              try {
+                File t = File.createTempFile("test", ".tmp", new File(path));
+                t.delete();
+                prefs.edit().putString("folder", path).apply();
+                toast(this, "Saving to " + path);
+              } catch (Exception e) { toast(this, "Cannot write here: " + e.getMessage()); }
+            }
+
+            void browse(File dir) {
+              File[] sub = dir.listFiles(File::isDirectory);
+              if (sub == null) sub = new File[0];
+              Arrays.sort(sub);
+              String[] names = new String[sub.length];
+              for (int i = 0; i < sub.length; i++) names[i] = sub[i].getName();
+              final File[] s = sub;
+              new AlertDialog.Builder(this).setTitle(dir.getAbsolutePath())
+                .setItems(names, (d, i) -> browse(s[i]))
+                .setPositiveButton("Save here", (d, i) -> choose(dir.getAbsolutePath()))
+                .setNeutralButton("New folder", (d, i) -> {
+                  EditText in = new EditText(this);
+                  in.setSingleLine();
+                  new AlertDialog.Builder(this).setTitle("Folder name").setView(in)
+                    .setPositiveButton("Create", (x, y) -> {
+                      File n = new File(dir, clean(in.getText().toString()));
+                      browse(n.isDirectory() || n.mkdir() ? n : dir);
+                    }).show();
+                })
+                .setNegativeButton("Cancel", null).show();
+            }
+
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              if (req != 7 || res != RESULT_OK || data == null || data.getData() == null) return;
+              Uri u = data.getData();
+              getContentResolver().takePersistableUriPermission(u, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+              prefs.edit().putString("folder", u.toString()).apply();
+              toast(this, "Folder selected");
+            }
+
+            static String clean(String n) {
+              n = n.replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+              return n.isEmpty() || n.startsWith("..") ? "download" : n;
+            }
+
+            void ask(String url, String agent, String disposition, String mime) {
+              if (!url.startsWith("http")) { toast(this, "This type of download is not supported"); return; }
+              String name = clean(URLUtil.guessFileName(url, disposition, mime));
+              String dir = folder(), referer = web.getUrl();
+              new AlertDialog.Builder(this).setTitle(name).setMessage("Save to:\n" + Uri.decode(dir))
+                .setPositiveButton("Download", (d, i) -> start(url, agent, referer, name, dir))
+                .setNeutralButton("Change folder", (d, i) -> { pickStorage(); toast(this, "Then press the download link again"); })
+                .setNegativeButton("Cancel", null).show();
+            }
+
+            void start(String url, String agent, String referer, String name, String dir) {
+              Job j = new Job();
+              j.name = name;
+              jobs.add(0, j);
+              active++;
+              Context app = getApplicationContext();
+              startForegroundService(new Intent(this, Keep.class));
+              new Thread(() -> {
+                fetch(app, j, url, agent, referer, dir);
+                ui.post(() -> {
+                  j.done = true;
+                  toast(app, j.name + ": " + j.status);
+                  if (--active == 0 && Keep.self != null) Keep.self.stopSelf();
+                });
+              }).start();
+              toast(this, "Download started");
+            }
+
+            static void fetch(Context app, Job j, String url, String agent, String referer, String dir) {
+              File part = null, target = null;
+              Uri doc = null;
+              long done = 0;
+              HttpURLConnection c = null;
+              try {
+                String at = url;
+                for (int hop = 0; ; hop++) {
+                  c = (HttpURLConnection) new URL(at).openConnection();
+                  c.setInstanceFollowRedirects(false);
+                  c.setConnectTimeout(20000);
+                  c.setReadTimeout(30000);
+                  String cookie = CookieManager.getInstance().getCookie(at);
+                  if (cookie != null) c.setRequestProperty("Cookie", cookie);
+                  if (agent != null) c.setRequestProperty("User-Agent", agent);
+                  if (referer != null && referer.startsWith("http") && !referer.startsWith(HOME)) c.setRequestProperty("Referer", referer);
+                  c.setRequestProperty("Accept-Encoding", "identity");
+                  int code = c.getResponseCode();
+                  if (code >= 300 && code < 400 && hop < 8) { at = new URL(new URL(at), c.getHeaderField("Location")).toString(); continue; }
+                  if (code != 200) throw new IOException("Server error " + code);
+                  break;
+                }
+                long total = c.getContentLengthLong();
+                OutputStream out;
+                if (dir.startsWith("content:")) {
+                  Uri tree = Uri.parse(dir);
+                  Uri parent = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree));
+                  doc = DocumentsContract.createDocument(app.getContentResolver(), parent, "application/octet-stream", j.name);
+                  out = app.getContentResolver().openOutputStream(doc);
+                } else {
+                  File d = new File(dir);
+                  if (total > 0 && total > d.getUsableSpace()) throw new IOException("Not enough space");
+                  target = new File(d, j.name);
+                  for (int i = 1; target.exists() || new File(target.getPath() + ".part").exists(); i++) target = new File(d, i + "-" + j.name);
+                  part = new File(target.getPath() + ".part");
+                  out = new FileOutputStream(part);
+                }
+                try (InputStream in = c.getInputStream(); OutputStream o = out) {
+                  byte[] buf = new byte[1 << 16];
+                  int n;
+                  while ((n = in.read(buf)) != -1) {
+                    if (j.stop) throw new IOException("Cancelled");
+                    o.write(buf, 0, n);
+                    done += n;
+                    j.status = (done >> 20) + " MB" + (total > 0 ? " of " + (total >> 20) + " MB" : "");
+                  }
+                }
+                if (total > 0 && done < total) throw new IOException("Connection lost");
+                if (part != null && !part.renameTo(target)) throw new IOException("Could not rename file");
+                j.status = "Done";
+              } catch (Exception e) {
+                j.status = "Failed: " + e.getMessage() + (done > 4000000000L ? " (FAT32 drives stop at 4 GB)" : "");
+                if (part != null) part.delete();
+                if (doc != null) try { DocumentsContract.deleteDocument(app.getContentResolver(), doc); } catch (Exception ignored) { }
+              } finally {
+                if (c != null) c.disconnect();
+              }
+            }
+
+            void downloads() {
+              String[] rows = new String[jobs.size()];
+              for (int i = 0; i < rows.length; i++) rows[i] = jobs.get(i).name + "\n" + jobs.get(i).status;
+              new AlertDialog.Builder(this).setTitle(rows.length == 0 ? "No downloads yet" : "Select a running download to cancel")
+                .setItems(rows, (d, i) -> { if (!jobs.get(i).done) jobs.get(i).stop = true; })
+                .setPositiveButton("Refresh", (d, i) -> downloads())
+                .setNegativeButton("Close", null).show();
+            }
+
+            static void toast(Context c, String s) { Toast.makeText(c, s, Toast.LENGTH_LONG).show(); }
+
+            void toggleCursor() {
+              cursorOn = !cursorOn;
+              cursor.setVisibility(cursorOn ? View.VISIBLE : View.GONE);
+              cursor.setX(cx); cursor.setY(cy);
+              if (cursorOn) web.requestFocus();
+              toast(this, cursorOn ? "Cursor on. Arrows move, OK clicks" : "Cursor off");
+            }
+
+            @Override public boolean dispatchKeyEvent(KeyEvent e) {
+              int k = e.getKeyCode();
+              boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+              if (k == KeyEvent.KEYCODE_MENU) { if (down && e.getRepeatCount() == 0) toggleCursor(); return true; }
+              if (cursorOn && full == null && web.hasFocus()) {
+                if (k >= KeyEvent.KEYCODE_DPAD_UP && k <= KeyEvent.KEYCODE_DPAD_RIGHT) {
+                  if (!down) return true;
+                  if (k == KeyEvent.KEYCODE_DPAD_UP && cy <= 0 && web.getScrollY() == 0) { bar.requestFocus(); return true; }
+                  float step = dp(14) + Math.min(e.getRepeatCount(), 10) * dp(3);
+                  float nx = cx + (k == KeyEvent.KEYCODE_DPAD_LEFT ? -step : k == KeyEvent.KEYCODE_DPAD_RIGHT ? step : 0);
+                  float ny = cy + (k == KeyEvent.KEYCODE_DPAD_UP ? -step : k == KeyEvent.KEYCODE_DPAD_DOWN ? step : 0);
+                  cx = Math.max(0, Math.min(web.getWidth() - dp(18), nx));
+                  cy = Math.max(0, Math.min(web.getHeight() - dp(18), ny));
+                  if (nx != cx || ny != cy) web.scrollBy((int) (nx - cx) * 3, Math.max(-web.getScrollY(), (int) (ny - cy) * 3));
+                  cursor.setX(cx); cursor.setY(cy);
+                  return true;
+                }
+                if (k == KeyEvent.KEYCODE_DPAD_CENTER || k == KeyEvent.KEYCODE_ENTER) {
+                  if (down && e.getRepeatCount() > 0) return true;
+                  long now = SystemClock.uptimeMillis();
+                  if (down) downAt = now;
+                  MotionEvent m = MotionEvent.obtain(downAt, now, down ? MotionEvent.ACTION_DOWN : MotionEvent.ACTION_UP, cx + dp(9), cy + dp(9), 0);
+                  web.dispatchTouchEvent(m);
+                  m.recycle();
+                  return true;
+                }
+              }
+              return super.dispatchKeyEvent(e);
+            }
+
+            @Override public void onBackPressed() {
+              if (full != null) web.loadUrl("javascript:document.exitFullscreen()");
+              else if (web.canGoBack()) web.goBack();
+              else if (active > 0) moveTaskToBack(true);
+              else super.onBackPressed();
+            }
+
+            public static class Keep extends Service {
+              static Keep self;
+              @Override public IBinder onBind(Intent i) { return null; }
+              @Override public int onStartCommand(Intent i, int flags, int id) {
+                getSystemService(NotificationManager.class).createNotificationChannel(new NotificationChannel("dl", "Downloads", NotificationManager.IMPORTANCE_LOW));
+                startForeground(1, new Notification.Builder(this, "dl").setSmallIcon(android.R.drawable.stat_sys_download).setContentTitle("Downloading").build());
+                self = this;
+                if (active == 0) stopSelf();
+                return START_NOT_STICKY;
+              }
+              @Override public void onDestroy() { self = null; }
+            }
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CalmBrowser
+          path: build/outputs/apk/debug/*.apk
